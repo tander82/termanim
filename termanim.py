@@ -171,7 +171,7 @@ def main():
 
     pl = sub.add_parser("play", help="play a .tanim on loop")
     pl.add_argument("file")
-    pl.add_argument("--fps", type=float, default=15.0)
+    pl.add_argument("--fps", type=float, default=None, help="override playback fps (default: from file)")
     pl.add_argument("--times", type=int, default=0, help="play N loops (0 = forever)")
     pl.set_defaults(fn=cmd_play)
 
