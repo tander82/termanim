@@ -16,7 +16,7 @@ import time
 import zlib
 from pathlib import Path
 
-MAGIC = b"TANIM1"
+MAGIC = b"TANIM2"
 HALF_BLOCK = "\u2580"
 
 
@@ -69,7 +69,7 @@ def cmd_convert(args):
         sys.exit("error: no frames decoded — bad file?")
     out_path = Path(args.output)
     with out_path.open("wb") as f:
-        f.write(MAGIC + struct.pack("<III", cols, rows, len(frames)))
+        f.write(MAGIC + struct.pack("<IIIf", cols, rows, len(frames), fps))
         for skip, blob in frames:
             f.write(struct.pack("<HI", skip, len(blob)) + blob)
     size_mb = out_path.stat().st_size / 1e6
@@ -82,16 +82,15 @@ def cmd_convert(args):
 def load_anim(path):
     data = Path(path).read_bytes()
     if data[:6] != MAGIC:
-        sys.exit("error: not a .tanim file")
-    cols, rows, count = struct.unpack_from("<III", data, 6)
-    off, frames = 18, []
-    cell_bytes = cols * rows * 6
+        sys.exit("error: not a .tanim file (or made by an older version — reconvert it)")
+    cols, rows, count, fps = struct.unpack_from("<IIIf", data, 6)
+    off, frames = 22, []
     for _ in range(count):
         skip, ln = struct.unpack_from("<HI", data, off)
         off += 6
         frames.append((skip, data[off:off + ln]))
         off += ln
-    return cols, rows, frames, cell_bytes
+    return cols, rows, frames, fps
 
 
 def render_frame(raw: bytes, cols: int, rows: int, prev: bytes) -> str:
@@ -114,10 +113,12 @@ def render_frame(raw: bytes, cols: int, rows: int, prev: bytes) -> str:
 
 
 def cmd_play(args):
-    cols, rows, frames, cell_bytes = load_anim(args.file)
-    spf = 1.0 / args.fps
+    cols, rows, frames, fps = load_anim(args.file)
+    if args.fps:
+        fps = args.fps
+    spf = 1.0 / fps
     total = sum(s for s, _ in frames)
-    print(f"{total} ticks @ {args.fps:.0f} fps = {total * spf:.1f}s loop, {cols}x{rows} — Ctrl+C to stop")
+    print(f"{total} ticks @ {fps:.0f} fps = {total * spf:.1f}s loop, {cols}x{rows} — Ctrl+C to stop")
     time.sleep(1.0)
     sys.stdout.write("\x1b[2J\x1b[?25l")
     try:
