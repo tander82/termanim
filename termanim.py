@@ -8,6 +8,7 @@ Requires: python 3.9+, ffmpeg in PATH (only for `convert`; `play` is stdlib-only
 """
 
 import argparse
+import re
 import shutil
 import struct
 import subprocess
@@ -93,21 +94,46 @@ def load_anim(path):
     return cols, rows, frames, fps
 
 
-def render_frame(raw: bytes, cols: int, rows: int, prev: bytes) -> str:
+def cell_escape(cell: bytes) -> str:
+    t, b = cell[:3], cell[3:]
+    return f"\x1b[38;2;{t[0]};{t[1]};{t[2]};48;2;{b[0]};{b[1]};{b[2]}m{HALF_BLOCK}"
+
+
+def render_full(raw: bytes, cols: int, rows: int) -> str:
     parts = ["\x1b[H"]
     for r in range(rows):
-        line = []
         base = r * cols * 6
-        for c in range(cols):
-            o = base + c * 6
-            cell = raw[o:o + 6]
-            if prev is not None and cell == prev[o:o + 6]:
-                continue
-            t, b = cell[:3], cell[3:]
-            line.append(f"\x1b[38;2;{t[0]};{t[1]};{t[2]};48;2;{b[0]};{b[1]};{b[2]}m{HALF_BLOCK}")
-        parts.append("".join(line))
+        parts.append("".join(cell_escape(raw[base + c * 6:base + c * 6 + 6])
+                             for c in range(cols)))
         if r < rows - 1:
             parts.append("\n")
+    parts.append("\x1b[0m")
+    return "".join(parts)
+
+
+def render_frame(raw: bytes, cols: int, rows: int, prev: bytes | None) -> str:
+    if prev is None:
+        return render_full(raw, cols, rows)
+    changed = 0
+    for o in range(0, cols * rows * 6, 6):
+        if raw[o:o + 6] != prev[o:o + 6]:
+            changed += 1
+    if changed * 2 > cols * rows:
+        return render_full(raw, cols, rows)
+    parts = []
+    for r in range(rows):
+        base = r * cols * 6
+        c = 0
+        while c < cols:
+            o = base + c * 6
+            if raw[o:o + 6] == prev[o:o + 6]:
+                c += 1
+                continue
+            run_start, run = c, []
+            while c < cols and raw[base + c * 6:base + c * 6 + 6] != prev[base + c * 6:base + c * 6 + 6]:
+                run.append(cell_escape(raw[base + c * 6:base + c * 6 + 6]))
+                c += 1
+            parts.append(f"\x1b[{r + 1};{run_start + 1}H" + "".join(run))
     parts.append("\x1b[0m")
     return "".join(parts)
 
@@ -118,25 +144,37 @@ def cmd_play(args):
         fps = args.fps
     spf = 1.0 / fps
     total = sum(s for s, _ in frames)
-    print(f"{total} ticks @ {fps:.0f} fps = {total * spf:.1f}s loop, {cols}x{rows} — Ctrl+C to stop")
+    timeline = []
+    t = 0.0
+    for skip, blob in frames:
+        timeline.append((t, blob))
+        t += skip * spf
+    duration = total * spf
+    print(f"{total} ticks @ {fps:.0f} fps = {duration:.1f}s loop, {cols}x{rows} — Ctrl+C to stop")
     time.sleep(1.0)
     sys.stdout.write("\x1b[2J\x1b[?25l")
+    start = time.monotonic()
+    last, prev = -1, None
+    loops = args.times
     try:
         while True:
-            prev = None
-            for skip, blob in frames:
-                start = time.monotonic()
-                raw = zlib.decompress(blob)
-                sys.stdout.write(render_frame(raw, cols, rows, prev))
-                sys.stdout.flush()
-                prev = raw
-                delay = skip * spf - (time.monotonic() - start)
-                if delay > 0:
-                    time.sleep(delay)
-            if args.times:
-                args.times -= 1
-                if args.times == 0:
-                    break
+            now = time.monotonic()
+            tick = int((now - start) / spf)
+            if tick >= total:
+                if loops:
+                    loops -= 1
+                    if loops == 0:
+                        break
+                start += duration
+                last, prev = -1, None
+                continue
+            if tick == last:
+                time.sleep(0.002)
+                continue
+            raw = zlib.decompress(timeline[tick][1])
+            sys.stdout.write(render_frame(raw, cols, rows, prev))
+            sys.stdout.flush()
+            prev, last = raw, tick
     except KeyboardInterrupt:
         pass
     finally:
@@ -144,17 +182,28 @@ def cmd_play(args):
         sys.stdout.flush()
 
 
-def auto_rows(cols: int, video: str) -> int:
+def probe_video(video: str):
     out = subprocess.run(
         ["ffmpeg", "-hide_banner", "-i", video],
         capture_output=True, text=True, stdin=subprocess.DEVNULL)
-    import re
-    m = re.search(r"(\d{2,5})x(\d{2,5})", out.stderr)
+    return out.stderr
+
+
+def auto_rows(cols: int, video: str) -> int:
+    m = re.search(r"(\d{2,5})x(\d{2,5})", probe_video(video))
     try:
         w, h = int(m.group(1)), int(m.group(2))
         return max(2, round(cols * (h / w) * 0.5))
     except Exception:
         return round(cols * 0.45)
+
+
+def source_fps(video: str) -> float:
+    m = re.search(r"([\d.]+)\s*fps", probe_video(video))
+    try:
+        return min(30.0, max(10.0, float(m.group(1))))
+    except Exception:
+        return 15.0
 
 
 def main():
@@ -166,7 +215,7 @@ def main():
     c.add_argument("-o", "--output", default=None)
     c.add_argument("--cols", type=int, default=100, help="width in characters (default 100)")
     c.add_argument("--rows", type=int, default=None, help="height in characters (default: auto)")
-    c.add_argument("--fps", type=float, default=15.0, help="target fps (default 15)")
+    c.add_argument("--fps", type=float, default=None, help="target fps (default: same as source, capped at 30)")
     c.set_defaults(fn=cmd_convert)
 
     pl = sub.add_parser("play", help="play a .tanim on loop")
@@ -181,6 +230,8 @@ def main():
             args.output = str(Path(args.video).with_suffix(".tanim"))
         if args.rows is None:
             args.rows = auto_rows(args.cols, args.video)
+        if args.fps is None:
+            args.fps = source_fps(args.video)
     args.fn(args)
 
 
